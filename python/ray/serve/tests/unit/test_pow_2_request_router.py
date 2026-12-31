@@ -2165,6 +2165,50 @@ async def test_update_running_replicas_refreshes_multiplexed_model_ids(
 
 
 @pytest.mark.asyncio
+async def test_multiplexed_model_ids_reused_until_placement_changes(
+    pow_2_router, monkeypatch
+):
+    """A retry can reuse fallback candidates until placement changes."""
+
+    class CountingReplica(FakeRunningReplica):
+        reads = 0
+
+        @property
+        def multiplexed_model_ids(self):
+            self.reads += 1
+            return super().multiplexed_model_ids
+
+    router = pow_2_router
+    monkeypatch.setattr(type(router), "_multiplexed_matching_timeout", float("inf"))
+    busy = CountingReplica("busy", model_ids={"a", "b"})
+    left, right = CountingReplica("left"), CountingReplica("right")
+    router.update_replicas([busy, left, right])
+    request = fake_pending_request(model_id="missing")
+    candidates = router.apply_multiplex_routing(request)
+    assert candidates == {left.replica_id, right.replica_id}
+    reads = busy.reads
+    candidates.clear()
+    assert router.apply_multiplex_routing(request) == {
+        left.replica_id,
+        right.replica_id,
+    }
+    assert busy.reads == reads
+
+    router.on_replica_actor_died(left.replica_id)
+    assert router.apply_multiplex_routing(request) == {right.replica_id}
+    router.on_replica_actor_died(right.replica_id)
+    assert router.apply_multiplex_routing(request) == {busy.replica_id}
+
+    # The same replica IDs can be reported with a different model placement.
+    router.update_replicas([busy, right])
+    assert router.apply_multiplex_routing(request) == {right.replica_id}
+    router.update_replicas([busy, CountingReplica("right", model_ids={"a", "b", "c"})])
+    assert router.apply_multiplex_routing(request) == {busy.replica_id}
+    router.update_replicas([])
+    assert router.apply_multiplex_routing(request) == set()
+
+
+@pytest.mark.asyncio
 async def test_rank_replicas_via_multiplex(
     pow_2_router: PowerOfTwoChoicesRequestRouter,
 ):

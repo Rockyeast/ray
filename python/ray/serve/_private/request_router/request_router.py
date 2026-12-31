@@ -230,6 +230,7 @@ class MultiplexMixin:
         # once for concurrent requests for the same model id.
         # Whenever there is a match, we will remove the model id from this set.
         self._multiplexed_model_id_fallback_match: Set[str] = set()
+        self._fewest_model_replica_ids: Optional[Set[ReplicaID]] = None
         self._replica_id_set: Set[ReplicaID] = set()
         self._replicas: Dict[ReplicaID, RunningReplica] = {}
 
@@ -255,6 +256,8 @@ class MultiplexMixin:
         """Remove the replica ID from the multiplexed model ID mapping.
         This is called when a replica actor dies.
         """
+        # Losing the last minimum can promote a previously busier replica.
+        self._fewest_model_replica_ids = None
         for id_set in self._multiplexed_model_id_to_replica_ids.values():
             id_set.discard(replica_id)
 
@@ -265,6 +268,7 @@ class MultiplexMixin:
 
         This should be called when the replicas are updated.
         """
+        self._fewest_model_replica_ids = None
         new_multiplexed_model_id_to_replica_ids = defaultdict(set)
 
         for r in replicas:
@@ -277,19 +281,21 @@ class MultiplexMixin:
 
     def _get_replica_ids_with_fewest_multiplexed_models(self) -> Set[ReplicaID]:
         """Get the set of replicas that have the fewest multiplexed models loaded."""
-        candidates = set()
-        sorted_replicas = sorted(
-            self._replicas.values(), key=lambda x: len(x.multiplexed_model_ids)
-        )
-        least_num_multiplexed_model_ids = math.inf
-        for replica in sorted_replicas:
-            if len(replica.multiplexed_model_ids) <= least_num_multiplexed_model_ids:
-                candidates.add(replica.replica_id)
-                least_num_multiplexed_model_ids = len(replica.multiplexed_model_ids)
-            else:
-                break
+        # Retries see the same model placement until a replica update or death.
+        if self._fewest_model_replica_ids is None:
+            candidates: Set[ReplicaID] = set()
+            minimum = math.inf
+            for replica in self._replicas.values():
+                count = len(replica.multiplexed_model_ids)
+                if count < minimum:
+                    minimum = count
+                    candidates.clear()
+                if count == minimum:
+                    candidates.add(replica.replica_id)
+            self._fewest_model_replica_ids = candidates
 
-        return candidates
+        # Callers can filter the returned set without affecting later requests.
+        return self._fewest_model_replica_ids.copy()
 
     @property
     def _multiplexed_matching_timeout(self) -> float:
