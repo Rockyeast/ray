@@ -411,6 +411,31 @@ async def test_backoff_when_all_exhausted_then_retries_on_drain(router):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "router",
+    [{"num_fallback_replicas": 0}, {"num_fallback_replicas": 1}],
+    indirect=True,
+)
+async def test_dead_owners_do_not_consume_ranks_before_broadcast(router):
+    """A locally known death should give the same ranks as the next update."""
+    replicas = [FakeRunningReplica(f"r{i}") for i in range(4)]
+    router.update_replicas(replicas)
+    request = _make_request("session")
+    initial = await router.choose_replicas(replicas, request)
+    for (replica,) in initial:
+        router.on_replica_actor_died(replica.replica_id)
+        replicas.remove(replica)
+
+    # No controller update yet. Both the primary and any configured
+    # fallback should now come from the surviving replicas.
+    before = await router.choose_replicas(replicas, request)
+    router.update_replicas(replicas)
+    after = await router.choose_replicas(replicas, request)
+    assert len(after) == len(initial)
+    assert before == after
+
+
+@pytest.mark.asyncio
 async def test_dead_primary_routes_to_fallback(router):
     """``ActorDiedError`` drops the primary from ``_replicas``; the
     ring's stale reference is filtered out and the request lands on

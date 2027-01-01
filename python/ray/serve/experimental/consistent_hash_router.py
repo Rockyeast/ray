@@ -206,7 +206,7 @@ class ConsistentHashRouter(RequestRouter):
         """Walk the ring and return the primary plus up to K distinct
         clockwise successor replicas.
         """
-        if not self._ring_hashes:
+        if not self._ring_hashes or not self._replicas:
             return []
 
         key_hash = _hash_bytes(routing_key.encode())
@@ -223,10 +223,12 @@ class ConsistentHashRouter(RequestRouter):
         max_ranked = 1 + self._num_fallback_replicas
         n = len(self._ring_hashes)
 
-        num_replicas = len(self._replica_set_snapshot)
+        # Actor death removes a replica locally before the next controller
+        # update rebuilds the ring. Only live owners count toward the limit.
+        num_replicas = len(self._replicas)
         for offset in range(n):
             replica_id = self._ring_replicas[(start_idx + offset) % n]
-            if replica_id in seen:
+            if replica_id in seen or replica_id not in self._replicas:
                 continue
             seen.add(replica_id)
             ranked.append(replica_id)
@@ -261,13 +263,7 @@ class ConsistentHashRouter(RequestRouter):
 
         ranked_ids = self._lookup_ranked_replicas(routing_key)
 
-        ranks: List[List[RunningReplica]] = []
-        for replica_id in ranked_ids:
-            replica = self._replicas.get(replica_id)
-            if replica is not None:
-                ranks.append([replica])
-
-        return ranks
+        return [[self._replicas[replica_id]] for replica_id in ranked_ids]
 
     async def _fulfill_pending_requests(self):
         """Overrides the base loop with two consistent-hash-specific
